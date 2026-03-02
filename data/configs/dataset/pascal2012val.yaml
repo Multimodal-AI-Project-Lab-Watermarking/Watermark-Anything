@@ -1,0 +1,3 @@
+type: pascal
+data_dir: data/datasets/VOC2012/val
+ann_file: data/datasets/VOC2012/annotations/voc2012_val_combined_coco.json

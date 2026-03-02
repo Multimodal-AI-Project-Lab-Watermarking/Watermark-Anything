@@ -1,0 +1,3 @@
+type: pascal
+data_dir: data/datasets/VOC2012/train
+ann_file: data/datasets/VOC2012/annotations/voc2012_train_combined_coco.json

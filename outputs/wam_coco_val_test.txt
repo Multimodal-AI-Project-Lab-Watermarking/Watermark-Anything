@@ -1,0 +1,26 @@
+Parsed arguments:
+Device: mps
+Model config file: checkpoints/params.json
+Model path: checkpoints/wam_mit.pth
+Dataset config file: data/configs/dataset/coco2014val.yaml
+Image ID save path: data/configs/test/coco_val_42.json
+Distortions: Identity()
+Random seed: 42
+
+Global dataset len: 1000
+Subset <= 5% mask len: 400
+Subset <= 10% mask len: 400
+Subset <= 20% mask len: 400
+Subset <= 30% mask len: 400
+Subset <= 40% mask len: 400
+Subset <= 50% mask len: 400
+Subset <= 60% mask len: 400
+Subset <= 70% mask len: 400
+Subset <= 80% mask len: 400
+Subset <= 90% mask len: 400
+Subset <= 95% mask len: 400
+Subset <= 100% mask len: 400
+=================================================
+Global Result: {'psnr': 38.39646857070923, 'ssim': 0.980233638226986, 'acc': 0.9724375, 'iou_1': 0.8445130398059264, 'iou_0': 0.9389481111243367}
+Subsets mean result: {'psnr': 38.43582698822022, 'ssim': 0.9802803008134168, 'acc': 0.9666145833333334, 'iou_1': 0.8389630013966235, 'iou_0': 0.9372179446533361}
+Execution time: 3078.25 seconds

@@ -1,0 +1,26 @@
+Parsed arguments:
+Device: mps
+Model config file: checkpoints/params.json
+Model path: checkpoints/wam_mit.pth
+Dataset config file: data/configs/dataset/pascal2012val.yaml
+Image ID save path: data/configs/test/pascal_val_imgIDs.json
+Distortions: Identity()
+Random seed: 42
+
+Global dataset len: 1000
+Subset <= 5% mask len: 88
+Subset <= 10% mask len: 112
+Subset <= 20% mask len: 243
+Subset <= 30% mask len: 245
+Subset <= 40% mask len: 197
+Subset <= 50% mask len: 169
+Subset <= 60% mask len: 152
+Subset <= 70% mask len: 125
+Subset <= 80% mask len: 55
+Subset <= 90% mask len: 34
+Subset <= 95% mask len: 6
+Subset <= 100% mask len: 23
+=================================================
+Global Result: {'psnr': 38.28315944671631, 'ssim': 0.979546367764473, 'acc': 0.9864375, 'iou_1': 0.8922871448993683, 'iou_0': 0.95637090498209}
+Subsets mean result: {'psnr': 38.328883015656764, 'ssim': 0.9787363355368947, 'acc': 0.9830604773130899, 'iou_1': 0.9088852984981819, 'iou_0': 0.9156452052883367}
+Execution time: 994.06 seconds
