@@ -27,6 +27,7 @@ if str(REPO_ROOT) not in sys.path:
 os.environ.setdefault("MPLCONFIGDIR", "/tmp/matplotlib")
 
 from notebooks.inference_utils import default_transform, load_model_from_checkpoint
+from watermark_anything.Noise import Noise
 from watermark_anything.data.loader import custom_collate
 from watermark_anything.data.metrics import iou, msg_predict_inference, psnr
 from watermark_anything.data.transforms import unnormalize_img
@@ -95,7 +96,7 @@ def resolve_device(device_arg: str) -> torch.device:
     return torch.device(device_arg)
 
 
-def eval_sample(image, mask, message_length, wam, device):
+def eval_sample(image, mask, message_length, wam, device, noise):
     result = {}
 
     # Keep test.py structure (explicit message), but use official WAM inference API.
@@ -107,7 +108,9 @@ def eval_sample(image, mask, message_length, wam, device):
     # Localized watermarking, analogous to test.py fusion.
     wm_image_fused = wm_image * mask + image * (1.0 - mask)
 
-    preds = wam.detect(wm_image_fused)["preds"]
+    wm_image_distorted, mask_distorted = noise(wm_image_fused, mask)
+
+    preds = wam.detect(wm_image_distorted)["preds"]
     mask_pred_logits = preds[:, 0:1, :, :]
     mask_pred_prob = torch.sigmoid(mask_pred_logits)
     bit_preds = preds[:, 1:, :, :]
@@ -122,12 +125,12 @@ def eval_sample(image, mask, message_length, wam, device):
     # Align mask prediction resolution to GT mask for IoU.
     mask_pred_logits_resized = F.interpolate(
         mask_pred_logits,
-        size=mask.shape[-2:],
+        size=mask_distorted.shape[-2:],
         mode="bilinear",
         align_corners=False,
     )
 
-    # Match test.py fidelity convention: compare full watermarked vs original.
+    # Match MaskWM fidelity protocol: evaluate the direct watermarked image before fusion/distortion.
     result["psnr"] = psnr(wm_image, image).mean().item()
     result["ssim"] = ssim(
         unnormalize_img(wm_image).clamp(0, 1),
@@ -136,12 +139,12 @@ def eval_sample(image, mask, message_length, wam, device):
         size_average=True,
     ).item()
     result["acc"] = bit_acc
-    result["iou_1"] = iou(mask_pred_logits_resized, mask, label=1).mean().item()
-    result["iou_0"] = iou(mask_pred_logits_resized, mask, label=0).mean().item()
+    result["iou_1"] = iou(mask_pred_logits_resized, mask_distorted, label=1).mean().item()
+    result["iou_0"] = iou(mask_pred_logits_resized, mask_distorted, label=0).mean().item()
     return result
 
 
-def eval_subset(dataset, message_length, wam, device):
+def eval_subset(dataset, message_length, wam, device, noise, num_workers):
     running_result = {
         "psnr": 0.0,
         "ssim": 0.0,
@@ -149,31 +152,25 @@ def eval_subset(dataset, message_length, wam, device):
         "iou_1": 0.0,
         "iou_0": 0.0,
     }
+    dataloader = DataLoader(
+        dataset,
+        batch_size=1,
+        num_workers=num_workers,
+        pin_memory=device.type == "cuda",
+        drop_last=True,
+        collate_fn=custom_collate,
+    )
 
-    def run_with_workers(num_workers: int):
-        dataloader = DataLoader(
-            dataset,
-            batch_size=1,
-            num_workers=num_workers,
-            pin_memory=True,
-            drop_last=True,
-            collate_fn=custom_collate,
-        )
-
-        local_result = {k: 0.0 for k in running_result.keys()}
-        valid_count = 0
-        for images, masks in tqdm(dataloader):
-            if images.numel() == 0:
-                continue
-            image = images[0].unsqueeze(0).to(device)
-            mask = masks[0].unsqueeze(0).float().to(device)
-            result = eval_sample(image, mask, message_length, wam, device)
-            for key in local_result.keys():
-                local_result[key] += float(result[key])
-            valid_count += 1
-        return local_result, valid_count
-
-    running_result, total_dataset_size = run_with_workers(8)
+    total_dataset_size = 0
+    for images, masks in tqdm(dataloader):
+        if images.numel() == 0:
+            continue
+        image = images[0].unsqueeze(0).to(device)
+        mask = masks[0].unsqueeze(0).float().to(device)
+        result = eval_sample(image, mask, message_length, wam, device, noise)
+        for key in running_result.keys():
+            running_result[key] += float(result[key])
+        total_dataset_size += 1
 
     if total_dataset_size == 0:
         return {k: float("nan") for k in running_result}
@@ -196,6 +193,8 @@ def main(args):
     print(f"Image ID save path: {args.img_ids_path}")
     print(f"Distortions: {args.distortions}")
     print(f"Random seed: {args.seed}")
+    print(f"Num workers: {args.num_workers}")
+    print(f"Skip global eval: {args.skip_global}")
     print(f"Test output path: {args.test_out_path}")
 
     os.makedirs(os.path.dirname(args.test_out_path), exist_ok=True)
@@ -203,9 +202,7 @@ def main(args):
     device = resolve_device(args.device)
     dataset_config = OmegaConf.load(args.dataset_config_path)
     assert dataset_config["type"] in ["coco", "pascal"], "Only coco and pascal dataset types are supported."
-
-    if args.distortions != "Identity()":
-        raise ValueError("WAM test supports only --distortions Identity() to stay consistent with notebook inference.")
+    noise = Noise(args.distortions).to(device).eval()
 
     # Reuse official notebook loader for maximum consistency.
     if args.verbose:
@@ -226,16 +223,18 @@ def main(args):
     with open(args.img_ids_path, "r", encoding="utf-8") as jf:
         subset_img_ids = json.load(jf)
 
-    global_subset = CocoTestSubset(
-        root=dataset_config["data_dir"],
-        annFile=dataset_config["ann_file"],
-        subset_ids=subset_img_ids["global"],
-        transform=default_transform,
-        mask_transform=identity_mask_transform,
-    )
-
-    global_result = eval_subset(global_subset, message_length, wam, device)
-    print(f"Global Result: {global_result}")
+    global_result = None
+    global_subset = None
+    if not args.skip_global:
+        global_subset = CocoTestSubset(
+            root=dataset_config["data_dir"],
+            annFile=dataset_config["ann_file"],
+            subset_ids=subset_img_ids["global"],
+            transform=default_transform,
+            mask_transform=identity_mask_transform,
+        )
+        global_result = eval_subset(global_subset, message_length, wam, device, noise, args.num_workers)
+        print(f"Global Result: {global_result}")
 
     running_result = {
         "psnr": 0.0,
@@ -254,7 +253,7 @@ def main(args):
             transform=default_transform,
             mask_transform=identity_mask_transform,
         )
-        subset_result = eval_subset(local_subset, message_length, wam, device)
+        subset_result = eval_subset(local_subset, message_length, wam, device, noise, args.num_workers)
         print(f"Subset <= {key}% mask result: {subset_result}")
         if not np.isnan(subset_result["psnr"]):
             used_subsets += 1
@@ -280,11 +279,15 @@ def main(args):
         f.write(f"Image ID save path: {args.img_ids_path}\n")
         f.write(f"Distortions: {args.distortions}\n")
         f.write(f"Random seed: {args.seed}\n\n")
-        f.write(f"Global dataset len: {len(global_subset)}\n")
+        f.write(f"Num workers: {args.num_workers}\n")
+        f.write(f"Skip global eval: {args.skip_global}\n\n")
+        if global_subset is not None:
+            f.write(f"Global dataset len: {len(global_subset)}\n")
         for key in subset_img_ids["local"].keys():
             f.write(f"Subset <= {key}% mask len: {len(subset_img_ids['local'][key])}\n")
         f.write("=================================================\n")
-        f.write(f"Global Result: {global_result}\n")
+        if global_result is not None:
+            f.write(f"Global Result: {global_result}\n")
         f.write(f"Subsets mean result: {running_result}\n")
         f.write(f"Execution time: {execution_time:.2f} seconds")
 
@@ -298,6 +301,8 @@ if __name__ == "__main__":
     parser.add_argument("--img_ids_path", type=str)
     parser.add_argument("--distortions", type=str, default="Identity()")
     parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--num_workers", type=int, default=0)
+    parser.add_argument("--skip_global", action="store_true")
     parser.add_argument("--test_out_path", type=str)
     parser.add_argument("--verbose", action="store_true")
     main(parser.parse_args())
