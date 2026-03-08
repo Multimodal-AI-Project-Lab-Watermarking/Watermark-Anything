@@ -11,3 +11,4 @@ diffusers
 compressai
 pillow
 transformers
+torchmetrics

@@ -1,3 +1,3 @@
 type: pascal
-data_dir: data/datasets/VOC2012/val
-ann_file: data/datasets/VOC2012/annotations/voc2012_val_combined_coco.json
+data_dir: /mnt/beegfs/ssd/mirror/projects/water_marking/MaskWM/data/dataset/PASCALVOC2012/JPEGImages
+ann_file: /mnt/beegfs/ssd/mirror/projects/water_marking/MaskWM/data/dataset/PASCALVOC2012/voc2012_val_combined_coco.json

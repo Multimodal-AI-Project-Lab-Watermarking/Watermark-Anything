@@ -13,11 +13,17 @@ from pathlib import Path
 import numpy as np
 import torch
 import torch.nn.functional as F
+import lpips
 from omegaconf import OmegaConf
 from pycocotools import mask as maskUtils
 from torch.utils.data import DataLoader
 from torchvision.datasets import CocoDetection
 from tqdm.auto import tqdm
+
+try:
+    from torchmetrics.image import FrechetInceptionDistance
+except ImportError:
+    from torchmetrics.image.fid import FrechetInceptionDistance
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
@@ -96,7 +102,7 @@ def resolve_device(device_arg: str) -> torch.device:
     return torch.device(device_arg)
 
 
-def eval_sample(image, mask, message_length, wam, device, noise):
+def eval_sample(image, mask, message_length, wam, device, noise, lpips_model, fid):
     result = {}
 
     # Keep test.py structure (explicit message), but use official WAM inference API.
@@ -108,7 +114,21 @@ def eval_sample(image, mask, message_length, wam, device, noise):
     # Localized watermarking, analogous to test.py fusion.
     wm_image_fused = wm_image * mask + image * (1.0 - mask)
 
-    wm_image_distorted, mask_distorted = noise(wm_image_fused, mask)
+    # Mirror the MaskWM evaluation flow: apply noise on the detector resolution.
+    detector_size = getattr(wam, "img_size_extractor", 256)
+    wm_image_fused_resized = F.interpolate(
+        wm_image_fused,
+        size=(detector_size, detector_size),
+        mode="bilinear",
+        align_corners=False,
+    )
+    mask_resized = F.interpolate(
+        mask,
+        size=(detector_size, detector_size),
+        mode="nearest",
+    )
+
+    wm_image_distorted, mask_distorted = noise(wm_image_fused_resized, mask_resized)
 
     preds = wam.detect(wm_image_distorted)["preds"]
     mask_pred_logits = preds[:, 0:1, :, :]
@@ -122,14 +142,6 @@ def eval_sample(image, mask, message_length, wam, device, noise):
     )
     bit_acc = (pred_message == (message.detach().cpu() > 0.5)).float().mean().item()
 
-    # Align mask prediction resolution to GT mask for IoU.
-    mask_pred_logits_resized = F.interpolate(
-        mask_pred_logits,
-        size=mask_distorted.shape[-2:],
-        mode="bilinear",
-        align_corners=False,
-    )
-
     # Match MaskWM fidelity protocol: evaluate the direct watermarked image before fusion/distortion.
     result["psnr"] = psnr(wm_image, image).mean().item()
     result["ssim"] = ssim(
@@ -138,19 +150,26 @@ def eval_sample(image, mask, message_length, wam, device, noise):
         data_range=1.0,
         size_average=True,
     ).item()
+    result["lpips"] = lpips_model(wm_image, image).item()
     result["acc"] = bit_acc
-    result["iou_1"] = iou(mask_pred_logits_resized, mask_distorted, label=1).mean().item()
-    result["iou_0"] = iou(mask_pred_logits_resized, mask_distorted, label=0).mean().item()
+    result["iou_1"] = iou(mask_pred_logits, mask_distorted, label=1).mean().item()
+    result["iou_0"] = iou(mask_pred_logits, mask_distorted, label=0).mean().item()
+
+    fid.update(unnormalize_img(wm_image).clamp(0, 1), real=False)
+    fid.update(unnormalize_img(image).clamp(0, 1), real=True)
     return result
 
 
-def eval_subset(dataset, message_length, wam, device, noise, num_workers):
+def eval_subset(dataset, message_length, wam, device, noise, lpips_model, num_workers):
+    fid = FrechetInceptionDistance(normalize=True).to(device)
     running_result = {
         "psnr": 0.0,
         "ssim": 0.0,
+        "lpips": 0.0,
         "acc": 0.0,
         "iou_1": 0.0,
         "iou_0": 0.0,
+        "fid": 0.0,
     }
     dataloader = DataLoader(
         dataset,
@@ -167,8 +186,10 @@ def eval_subset(dataset, message_length, wam, device, noise, num_workers):
             continue
         image = images[0].unsqueeze(0).to(device)
         mask = masks[0].unsqueeze(0).float().to(device)
-        result = eval_sample(image, mask, message_length, wam, device, noise)
+        result = eval_sample(image, mask, message_length, wam, device, noise, lpips_model, fid)
         for key in running_result.keys():
+            if key == "fid":
+                continue
             running_result[key] += float(result[key])
         total_dataset_size += 1
 
@@ -176,7 +197,10 @@ def eval_subset(dataset, message_length, wam, device, noise, num_workers):
         return {k: float("nan") for k in running_result}
 
     for key in running_result.keys():
+        if key == "fid":
+            continue
         running_result[key] /= total_dataset_size
+    running_result["fid"] = fid.compute().item()
     return running_result
 
 
@@ -210,6 +234,7 @@ def main(args):
     else:
         with contextlib.redirect_stdout(io.StringIO()):
             wam = load_model_from_checkpoint(args.model_config_path, args.model_path).to(device).eval()
+    lpips_model = lpips.LPIPS(net="alex").to(device).eval()
     message_length = wam.get_random_msg(1).shape[-1]
     print(
         "Loaded WAM model: "
@@ -233,15 +258,17 @@ def main(args):
             transform=default_transform,
             mask_transform=identity_mask_transform,
         )
-        global_result = eval_subset(global_subset, message_length, wam, device, noise, args.num_workers)
+        global_result = eval_subset(global_subset, message_length, wam, device, noise, lpips_model, args.num_workers)
         print(f"Global Result: {global_result}")
 
     running_result = {
         "psnr": 0.0,
         "ssim": 0.0,
+        "lpips": 0.0,
         "acc": 0.0,
         "iou_1": 0.0,
         "iou_0": 0.0,
+        "fid": 0.0,
     }
     used_subsets = 0
 
@@ -253,7 +280,7 @@ def main(args):
             transform=default_transform,
             mask_transform=identity_mask_transform,
         )
-        subset_result = eval_subset(local_subset, message_length, wam, device, noise, args.num_workers)
+        subset_result = eval_subset(local_subset, message_length, wam, device, noise, lpips_model, args.num_workers)
         print(f"Subset <= {key}% mask result: {subset_result}")
         if not np.isnan(subset_result["psnr"]):
             used_subsets += 1
