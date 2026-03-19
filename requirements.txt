@@ -12,3 +12,4 @@ compressai
 pillow
 transformers
 torchmetrics
+torch-fidelity

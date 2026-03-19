@@ -160,9 +160,8 @@ def eval_sample(image, mask, message_length, wam, device, noise, lpips_model, fi
     return result
 
 
-def eval_subset(dataset, message_length, wam, device, noise, lpips_model, num_workers):
-    fid = FrechetInceptionDistance(normalize=True).to(device)
-    running_result = {
+def init_running_result():
+    return {
         "psnr": 0.0,
         "ssim": 0.0,
         "lpips": 0.0,
@@ -171,6 +170,40 @@ def eval_subset(dataset, message_length, wam, device, noise, lpips_model, num_wo
         "iou_0": 0.0,
         "fid": 0.0,
     }
+
+
+def add_result_sum(target_result, source_result):
+    for metric_name in target_result.keys():
+        if metric_name == "fid":
+            continue
+        target_result[metric_name] += float(source_result[metric_name])
+
+
+def finalize_mean_result(sum_result, total_count):
+    result = init_running_result()
+    if total_count == 0:
+        return result
+    for metric_name in result.keys():
+        if metric_name == "fid":
+            result[metric_name] = float(sum_result[metric_name])
+        else:
+            result[metric_name] = float(sum_result[metric_name]) / total_count
+    return result
+
+
+def eval_subset(
+    dataset,
+    message_length,
+    wam,
+    device,
+    noise,
+    lpips_model,
+    num_workers,
+    invert_mask=False,
+    use_full_image_mask=False,
+):
+    fid = FrechetInceptionDistance(normalize=True).to(device)
+    running_sum = init_running_result()
     dataloader = DataLoader(
         dataset,
         batch_size=1,
@@ -180,28 +213,25 @@ def eval_subset(dataset, message_length, wam, device, noise, lpips_model, num_wo
         collate_fn=custom_collate,
     )
 
-    total_dataset_size = 0
+    total_eval_count = 0
     for images, masks in tqdm(dataloader):
         if images.numel() == 0:
             continue
         image = images[0].unsqueeze(0).to(device)
         mask = masks[0].unsqueeze(0).float().to(device)
+        if use_full_image_mask:
+            mask = torch.ones_like(mask)
+        if invert_mask:
+            mask = 1.0 - mask
         result = eval_sample(image, mask, message_length, wam, device, noise, lpips_model, fid)
-        for key in running_result.keys():
-            if key == "fid":
-                continue
-            running_result[key] += float(result[key])
-        total_dataset_size += 1
+        add_result_sum(running_sum, result)
+        total_eval_count += 1
 
-    if total_dataset_size == 0:
-        return {k: float("nan") for k in running_result}
+    if total_eval_count == 0:
+        return running_sum, 0
 
-    for key in running_result.keys():
-        if key == "fid":
-            continue
-        running_result[key] /= total_dataset_size
-    running_result["fid"] = fid.compute().item()
-    return running_result
+    running_sum["fid"] = fid.compute().item()
+    return running_sum, total_eval_count
 
 
 @torch.no_grad()
@@ -258,21 +288,29 @@ def main(args):
             transform=default_transform,
             mask_transform=identity_mask_transform,
         )
-        global_result = eval_subset(global_subset, message_length, wam, device, noise, lpips_model, args.num_workers)
+        print("Global evaluation uses full-image masks (no inversion).")
+        global_result_sum, global_eval_count = eval_subset(
+            global_subset,
+            message_length,
+            wam,
+            device,
+            noise,
+            lpips_model,
+            args.num_workers,
+            invert_mask=False,
+            use_full_image_mask=True,
+        )
+        global_result = finalize_mean_result(global_result_sum, global_eval_count)
         print(f"Global Result: {global_result}")
 
-    running_result = {
-        "psnr": 0.0,
-        "ssim": 0.0,
-        "lpips": 0.0,
-        "acc": 0.0,
-        "iou_1": 0.0,
-        "iou_0": 0.0,
-        "fid": 0.0,
-    }
-    used_subsets = 0
+    local_keys = sorted(subset_img_ids["local"].keys(), key=lambda x: int(x))
+    inverse_local_key_map = {key: local_keys[-(idx + 1)] for idx, key in enumerate(local_keys)}
 
-    for key in subset_img_ids["local"].keys():
+    local_bucket_sums = {key: init_running_result() for key in local_keys}
+    local_bucket_fid_weighted_sum = {key: 0.0 for key in local_keys}
+    local_bucket_counts = {key: 0 for key in local_keys}
+
+    for key in local_keys:
         local_subset = CocoTestSubset(
             root=dataset_config["data_dir"],
             annFile=dataset_config["ann_file"],
@@ -280,18 +318,39 @@ def main(args):
             transform=default_transform,
             mask_transform=identity_mask_transform,
         )
-        subset_result = eval_subset(local_subset, message_length, wam, device, noise, lpips_model, args.num_workers)
-        print(f"Subset <= {key}% mask result: {subset_result}")
-        if not np.isnan(subset_result["psnr"]):
-            used_subsets += 1
-            for metric in running_result.keys():
-                running_result[metric] += float(subset_result[metric])
+        subset_result_forward_sum, forward_count = eval_subset(
+            local_subset, message_length, wam, device, noise, lpips_model, args.num_workers, invert_mask=False
+        )
+        add_result_sum(local_bucket_sums[key], subset_result_forward_sum)
+        local_bucket_fid_weighted_sum[key] += float(subset_result_forward_sum["fid"]) * forward_count
+        local_bucket_counts[key] += forward_count
 
-    if used_subsets > 0:
-        for metric in running_result.keys():
-            running_result[metric] /= used_subsets
-    else:
-        running_result = {k: float("nan") for k in running_result}
+        subset_result_inverse_sum, inverse_count = eval_subset(
+            local_subset, message_length, wam, device, noise, lpips_model, args.num_workers, invert_mask=True
+        )
+        inverse_key = inverse_local_key_map[key]
+        add_result_sum(local_bucket_sums[inverse_key], subset_result_inverse_sum)
+        local_bucket_fid_weighted_sum[inverse_key] += float(subset_result_inverse_sum["fid"]) * inverse_count
+        local_bucket_counts[inverse_key] += inverse_count
+
+    subset_results = []
+    running_result_sum = init_running_result()
+    running_result_total_count = 0
+    running_result_fid_weighted_sum = 0.0
+    for key in local_keys:
+        bucket_sum = local_bucket_sums[key]
+        if local_bucket_counts[key] > 0:
+            bucket_sum["fid"] = local_bucket_fid_weighted_sum[key] / local_bucket_counts[key]
+        bucket_result = finalize_mean_result(bucket_sum, local_bucket_counts[key])
+        print(f"Subset <= {key}% mask result: {bucket_result}")
+        subset_results.append((key, bucket_result))
+        add_result_sum(running_result_sum, local_bucket_sums[key])
+        running_result_fid_weighted_sum += local_bucket_fid_weighted_sum[key]
+        running_result_total_count += local_bucket_counts[key]
+
+    if running_result_total_count > 0:
+        running_result_sum["fid"] = running_result_fid_weighted_sum / running_result_total_count
+    running_result = finalize_mean_result(running_result_sum, running_result_total_count)
 
     print(f"Subsets mean result : {running_result}")
     execution_time = time.time() - start_time
@@ -310,13 +369,15 @@ def main(args):
         f.write(f"Skip global eval: {args.skip_global}\n\n")
         if global_subset is not None:
             f.write(f"Global dataset len: {len(global_subset)}\n")
-        for key in subset_img_ids["local"].keys():
-            f.write(f"Subset <= {key}% mask len: {len(subset_img_ids['local'][key])}\n")
+        for key in local_keys:
+            f.write(f"Subset <= {key}% mask len: {local_bucket_counts[key]}\n")
         f.write("=================================================\n")
         if global_result is not None:
             f.write(f"Global Result: {global_result}\n")
         f.write(f"Subsets mean result: {running_result}\n")
-        f.write(f"Execution time: {execution_time:.2f} seconds")
+        f.write(f"Execution time: {execution_time:.2f} seconds\n")
+        for key, subset_result in subset_results:
+            f.write(f"Subset <= {key}% mask result: {subset_result}\n")
 
 
 if __name__ == "__main__":

@@ -3,3 +3,5 @@ __pycache__
 output
 *.pth
 data/datasets/
+conda-env/
+.venv/

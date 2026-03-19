@@ -1,6 +1,8 @@
 # 🐤 Watermark Anything
 
-Implementation and pretrained models for the paper [**Watermark Anything**](https://arxiv.org/abs/2411.07231). 
+> Adaptations for running the same evaluation as in MaskWM or exporting images at the end of the README file.
+
+Implementation and pretrained models for the paper [**Watermark Anything**](https://arxiv.org/abs/2411.07231).
 Our approach allows for embedding (possibly multiple) localized watermarks into images.
 
 <!-- [[`Webpage`](...)] -->
@@ -19,7 +21,7 @@ Our approach allows for embedding (possibly multiple) localized watermarks into 
 
 ### [December 12, 2024] - New WAM Model Released Under MIT License!
 - 📢 We are excited to announce the release of the weights for our new model, trained on a subset of the [SA-1B](https://ai.meta.com/datasets/segment-anything/) dataset, now available under the MIT License.
-- We've also enhanced the model's robustness, particularly in handling moving watermarked objects in images, and for the rest it should yield similar results than the model in the publication. 
+- We've also enhanced the model's robustness, particularly in handling moving watermarked objects in images, and for the rest it should yield similar results than the model in the publication.
 
 
 ## Requirements
@@ -113,7 +115,7 @@ os.makedirs(output_dir, exist_ok=True)
 
 Example of script for watermark embedding, detection and decoding for one message:
 
-```py 
+```py
 # Define a 32-bit message to be embedded into the images
 wm_msg = torch.randint(0, 2, (32,)).float().to(device)
 
@@ -127,7 +129,7 @@ for img_ in os.listdir(img_dir):
     img_path = os.path.join(img_dir, img_)
     img = Image.open(img_path).convert("RGB")
     img_pt = default_transform(img).unsqueeze(0).to(device)  # [1, 3, H, W]
-    
+
     # Embed the watermark message into the image
     outputs = wam.embed(img_pt, wm_msg)
 
@@ -139,7 +141,7 @@ for img_ in os.listdir(img_dir):
     preds = wam.detect(img_w)["preds"]  # [1, 33, 256, 256]
     mask_preds = F.sigmoid(preds[:, 0, :, :])  # [1, 256, 256], predicted mask
     bit_preds = preds[:, 1:, :, :]  # [1, 32, 256, 256], predicted bits
-    
+
     # Predict the embedded message and calculate bit accuracy
     pred_message = msg_predict_inference(bit_preds, mask_preds).cpu().float()  # [1, 32]
     bit_acc = (pred_message == wm_msg).float().mean().item()
@@ -149,7 +151,7 @@ for img_ in os.listdir(img_dir):
     save_image(unnormalize_img(img_w), f"{output_dir}/{img_}_wm.png")
     save_image(mask_preds_res, f"{output_dir}/{img_}_pred.png")
     save_image(mask, f"{output_dir}/{img_}_target.png")
-    
+
     # Print the predicted message and bit accuracy for each image
     print(f"Predicted message for image {img_}: ", pred_message[0].numpy())
     print(f"Bit accuracy for image {img_}: ", bit_acc)
@@ -163,7 +165,7 @@ for img_ in os.listdir(img_dir):
 <summary>Example of script for watermark embedding, detection and decoding for multiple messages:</summary>
 <br>
 
-```py 
+```py
 from inference_utils import multiwm_dbscan
 
 # DBSCAN parameters for detection
@@ -176,14 +178,14 @@ proportion_masked = 0.1 # max proportion per watermark, randomly placed
 
 for img_ in os.listdir(img_dir):
     img = os.path.join(img_dir, img_)
-    img = Image.open(img, "r").convert("RGB")  
+    img = Image.open(img, "r").convert("RGB")
     img_pt = default_transform(img).unsqueeze(0).to(device)
     # Mask to use. 1 values correspond to pixels where the watermark will be placed.
     masks = create_random_mask(img_pt, num_masks=len(wm_msgs), mask_percentage=proportion_masked)  # create one random mask per message
     multi_wm_img = img_pt.clone()
     for ii in range(len(wm_msgs)):
         wm_msg, mask = wm_msgs[ii].unsqueeze(0), masks[ii]
-        outputs = wam.embed(img_pt, wm_msg) 
+        outputs = wam.embed(img_pt, wm_msg)
         multi_wm_img = outputs['imgs_w'] * mask + multi_wm_img * (1 - mask)  # [1, 3, H, W]
 
     # Detect the watermark in the multi-watermarked image
@@ -220,7 +222,7 @@ torchrun --nproc_per_node=2  train.py \
     --seed 42 --perceptual_loss none --lambda_i 0.0 --lambda_d 0.0 --lambda_w 1.0 --lambda_w2 10.0 \
     --nbits 32 --scaling_i 1.0 --scaling_w 0.3 \
     --train_dir <COCO_TRAIN_DIRECTORY_PATH> --train_annotation_file <COCO_TRAIN_ANNOTATION_FILE_PATH> \
-    --val_dir <COCO_VALIDATION_DIRECTORY_PATH> --val_annotation_file <COCO_VALIDATION_ANNOTATION_FILE_PATH> 
+    --val_dir <COCO_VALIDATION_DIRECTORY_PATH> --val_annotation_file <COCO_VALIDATION_ANNOTATION_FILE_PATH>
 ```
 
 To run on 8 GPUs, start instead with:
@@ -270,7 +272,7 @@ See [contributing](.github/CONTRIBUTING.md) and the [code of conduct](.github/CO
 
 ## See Also
 
-- [**VideoSeal**](https://github.com/facebookresearch/videoseal).  
+- [**VideoSeal**](https://github.com/facebookresearch/videoseal).
 If you need good models for image and video watermarking (without watermark localization and the ability to extract multiple messages). VideoSeal hides 256-bits in Y channel only.
 - [**AudioSeal**](https://github.com/facebookresearch/audioseal)
 - [**Segment Anything**](https://github.com/facebookresearch/segment-anything/)
@@ -286,3 +288,49 @@ If you find this repository useful, please consider giving a star :star: and ple
   booktitle={International Conference on Learning Representations (ICLR)},
   year={2025}
 }
+```
+
+# Running same evaluation as in MaskWM
+
+Create a python virtual environment or a conda environment and install the `requirements.txt`.
+
+Download the model weights (from [Hugging Face](https://huggingface.co/facebook/watermark-anything)) and put them into the `checkpoints` folder as `wam_mit.pth`, then run the following script. The `dataset_config_path` and `img_ids_path` arguments are the same as in the main repository. Documentation for the `test_out_path`, `distortions`and `seed` arguments can also be found in the main repository.
+
+```bash
+python scripts/test_wam.py \
+  --device "auto" \
+  --model_config_path "checkpoints/params.json" \
+  --model_path "checkpoints/wam_mit.pth" \
+  --dataset_config_path "data/configs/dataset/coco2014val.yaml" \
+  --img_ids_path "data/configs/test/coco_val_42.json" \
+  --test_out_path "outputs/test/wam_coco_no_distortions_val42_seed42.txt" \
+  --distortions "Identity()" \
+  --seed 42 \
+  --skip_global \
+  --num_workers 0
+```
+
+# Exporting Watermarked Outputs for Specific COCO IDs
+
+Use `scripts/export_wam_coco_ids.py` when you want to generate visual artifacts for a selected subset of COCO images.
+The script embeds a random watermark message per image and exports:
+- original images
+- localized watermarked images
+- residual maps (scaled absolute difference)
+- a `psnr_scores.csv` file with per-image PSNR values
+
+```bash
+python scripts/export_wam_coco_ids.py \
+    --device "auto" \
+    --model_config_path "checkpoints/params.json" \
+    --model_path "checkpoints/wam_mit.pth" \
+    --dataset_config_path "data/configs/dataset/coco2014val.yaml" \
+    --image_ids_file "data/configs/test/coco_val_42.json" \
+    --output_dir "outputs/export_coco_ids" \
+    --image_size 512 \
+    --residual_scale 10.0 \
+    --seed 42
+```
+
+You can also pass IDs directly with `--image_ids 42 1337 9001`.
+If you want to watermark the whole image instead of using annotation masks, add `--full_image_mask`.
